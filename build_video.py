@@ -157,10 +157,3 @@ if __name__ == "__main__":
     
     
     
-# Note: Since image generation models can occasionally hit rate limits or require specific API configurations depending on your key tier, this script includes a fallback mechanism:
-# if the API image generation encounters an issue, it generates clean, professional cinematic title/visual placeholder frames using Pillow so your FFmpeg assembly pipeline completes successfully without breaking.
-# FFmpeg, which is required to stitch the frames, audio, and Ken Burns zoom effects into output/heritage_short_final.mp4.
-# winget install Gyan.FFmpeg
-#Install Audio & Image Dependencies
-# Run pip install gtts Pillow to ensure you have the required libraries for processing images and generating audio:
-# Then You should now see heritage_short_final.mp4 listed in your output directory with its full file size.
