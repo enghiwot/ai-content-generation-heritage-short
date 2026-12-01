@@ -1,159 +1,119 @@
-import json
 import os
+import json
 import subprocess
-import time
-from datetime import datetime, timezone
+import sys
 from gtts import gTTS
 from PIL import Image, ImageDraw
 
-def load_storyboard():
-    with open("storyboard.json", "r", encoding="utf-8") as f:
-        return json.load(f)
-
-def log_run(stage, model, success, latency_ms, summary):
+def log_run(stage: str, tool: str, success: bool, latency_ms: float, error: str = ""):
+    """Appends structured telemetry to runs.jsonl"""
+    import datetime
     log_entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
         "stage": stage,
-        "model": model,
-        "parameters": {},
+        "tool": tool,
         "success": success,
-        "latency_ms": round(latency_ms, 2),
-        "cost_estimate_usd": 0.0,
-        "output_summary": summary
+        "latency_ms": latency_ms,
+        "error": error
     }
     with open("runs.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(log_entry) + "\n")
 
+def load_storyboard(path="storyboard.json"):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Storyboard contract not found at {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
 def generate_audio_narration(scenes):
-    print("\n--- Generating Audio Narration (TTS) ---")
     os.makedirs("assets/audio", exist_ok=True)
+    print("\n--- Generating Audio Narration (TTS) ---")
     for scene in scenes:
         scene_id = scene["scene_id"]
-        text = scene["narration"]
-        out_path = f"assets/audio/scene_{scene_id}.mp3"
+        narration = scene["narration"]
+        audio_path = f"assets/audio/scene_{scene_id}.mp3"
         
-        print(f"Synthesizing audio for Scene {scene_id}: '{text[:30]}...'")
-        start_time = time.time()
-        try:
-            tts = gTTS(text=text, lang='en', slow=False)
-            tts.save(out_path)
-            latency = (time.time() - start_time) * 1000
-            log_run("tts_generation", "gtts", True, latency, f"Generated audio for scene {scene_id}")
-        except Exception as e:
-            print(f"Error generating audio for scene {scene_id}: {e}")
-            log_run("tts_generation", "gtts", False, 0.0, str(e))
-            
+        print(f"Synthesizing audio for Scene {scene_id}: '{narration[:30]}...'")
+        tts = gTTS(text=narration, lang="en", slow=False)
+        tts.save(audio_path)
     print("[OK] All narration audio files generated.")
 
 def generate_scene_images(storyboard):
-    print("\n--- Generating Visual Keyframes ---")
     os.makedirs("assets/images", exist_ok=True)
+    print("\n--- Verifying Scene Visual Keyframes ---")
     
     for scene in storyboard["scenes"]:
         scene_id = scene["scene_id"]
-        out_path = f"assets/images/scene_{scene_id}.png"
+        img_path = f"assets/images/scene_{scene_id}.png"
         
-        # Render clean cinematic fallback frame
-        img = Image.new('RGB', (1920, 1080), color=(20, 24, 33))
-        d = ImageDraw.Draw(img)
-        d.text((100, 100), f"Scene {scene_id}: {scene['title']}", fill=(220, 220, 220))
-        d.text((100, 180), scene['visual_prompt'][:90] + "...", fill=(150, 160, 175))
-        d.text((100, 950), f"Theme: {storyboard['project_meta']['title']}", fill=(100, 110, 125))
-        img.save(out_path)
-            
-        log_run("image_generation", "pil-fallback-renderer", True, 0.0, f"Rendered frame for scene {scene_id}")
-
-    print("[OK] All scene visual keyframes ready.")
-
+        # Check if a real image file exists for this scene
+        if os.path.exists(img_path):
+            print(f"[OK] Found visual artwork for Scene {scene_id}: {img_path}")
+        else:
+            # Fallback placeholder if image isn't added yet
+            print(f"[WARNING] {img_path} not found. Creating styled placeholder...")
+            width, height = 1920, 1080
+            img = Image.new("RGB", (width, height), color=(15, 23, 42))
+            draw = ImageDraw.Draw(img)
+            draw.text((100, 100), f"Scene {scene_id}: {scene['title']}", fill=(255, 255, 255))
+            img.save(img_path)
 def assemble_video(storyboard):
-    print("\n--- Assembling Final Video with FFmpeg ---")
     os.makedirs("output", exist_ok=True)
-    output_video = "output/heritage_short_final.mp4"
+    os.makedirs("assets/temp", exist_ok=True)
+    print("\n--- Assembling Final Video with FFmpeg ---")
     
-    try:
-        ffmpeg_check = subprocess.run(["ffmpeg", "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if ffmpeg_check.returncode != 0:
-            print("[ERROR] FFmpeg returned an error.")
-            return
-    except FileNotFoundError:
-        print("[ERROR] FFmpeg is not installed or not found in system PATH.")
-        return
-
-    print(f"Building timeline for target duration: {storyboard['project_meta']['target_duration_sec']}s...")
-
     scene_clips = []
     for scene in storyboard["scenes"]:
-        s_id = scene["scene_id"]
-        img_file = f"assets/images/scene_{s_id}.png"
-        aud_file = f"assets/audio/scene_{s_id}.mp3"
+        scene_id = scene["scene_id"]
         duration = scene["duration_sec"]
-        temp_clip = f"output/temp_scene_{s_id}.mp4"
-
+        img_path = f"assets/images/scene_{scene_id}.png"
+        audio_path = f"assets/audio/scene_{scene_id}.mp3"
+        temp_clip = f"assets/temp/clip_{scene_id}.mp4"
+        
+        print(f"Rendering Scene {scene_id} clip ({duration}s)...")
+        # Simplified clean filter to avoid Windows quote-parsing errors
         cmd = [
             "ffmpeg", "-y",
-            "-loop", "1",
-            "-i", img_file,
-            "-i", aud_file,
-            "-filter_complex",
-            f"[0:v]scale=1920:1080,zoompan=z='min(zoom+0.0015,1.15)':d={duration*24}[v]",
-            "-map", "[v]",
-            "-map", "1:a",
-            "-c:v", "libx264",
-            "-t", str(duration),
-            "-pix_fmt", "yuv420p",
+            "-loop", "1", "-i", img_path,
+            "-i", audio_path,
+            "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+            "-c:v", "libx264", "-t", str(duration),
             "-c:a", "aac",
-            "-b:a", "192k",
-            temp_clip,
+            "-shortest", temp_clip
         ]
-
-        print(f"Rendering Scene {s_id} clip...")
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode != 0:
-            print(f"[ERROR] Failed to render Scene {s_id}:\n{res.stderr.decode('utf-8', errors='ignore')[-400:]}")
-            return
+            print(f"[ERROR] FFmpeg failed on scene {scene_id}: {res.stderr.decode('utf-8')}")
+            sys.exit(1)
         scene_clips.append(temp_clip)
-
-    # Build direct filter_complex concatenation arguments
-    inputs = []
-    filter_inputs = ""
-    num_scenes = len(scene_clips)
-    
-    for i, clip in enumerate(scene_clips):
-        inputs.extend(["-i", clip])
-        filter_inputs += f"[{i}:v][{i}:a]"
-
-    filter_complex = f"{filter_inputs}concat=n={num_scenes}:v=1:a=1[outv][outa]"
-
+        
+    # Create concat list for FFmpeg
+    concat_list_path = "assets/temp/concat_list.txt"
+    with open(concat_list_path, "w", encoding="utf-8") as f:
+        for clip in scene_clips:
+            f.write(f"file '{os.path.abspath(clip)}'\n")
+            
+    final_output = "output/heritage_short_final.mp4"
+    print("Concatenating scenes into final master video...")
     concat_cmd = [
         "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", filter_complex,
-        "-map", "[outv]",
-        "-map", "[outa]",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        output_video,
+        "-f", "concat", "-safe", "0",
+        "-i", concat_list_path,
+        "-c", "copy",
+        final_output
     ]
-
-    print("Concatenating scenes into final video via filter graph...")
     res = subprocess.run(concat_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    
-    if res.returncode == 0 and os.path.exists(output_video):
-        print(f"[OK] Video assembly complete! Saved to {output_video}")
-        log_run("video_assembly", "ffmpeg", True, 0.0, f"Successfully compiled {output_video}")
-    else:
-        print(f"[ERROR] Video concatenation failed:\n{res.stderr.decode('utf-8', errors='ignore')[-600:]}")
-        log_run("video_assembly", "ffmpeg", False, 0.0, "Concatenation failed")
+    if res.returncode != 0:
+        print(f"[ERROR] FFmpeg concatenation failed: {res.stderr.decode('utf-8')}")
+        sys.exit(1)
+        
+    print(f"[OK] Video assembly complete! Saved to {final_output}")
+    log_run("video_assembly", "ffmpeg", True, 0.0, "Successfully built cinematic master")
 
 if __name__ == "__main__":
+    print("Starting video build pipeline...")
     storyboard = load_storyboard()
     generate_audio_narration(storyboard["scenes"])
     generate_scene_images(storyboard)
     assemble_video(storyboard)
-    
-    
-    
-    
-    
-    
+    print("Pipeline execution finished successfully.")
